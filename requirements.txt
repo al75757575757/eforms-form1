@@ -1,7 +1,7 @@
 pypdf
 pyyaml
 playwright
-pymupdf
+pymupdf<2  # hardened fork: 2.x adds onnxruntime, numpy, networkx, protobuf... the helper needs none of them
 rich
 questionary
 openpyxl

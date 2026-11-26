@@ -13,7 +13,7 @@ Scope: the helper on your computer, keeping its inventory in the local CSV. The 
 |---|---|---|
 | **Update check** | On by default. Asks GitHub once a day and offers the latest release of SK360/eforms-form1 | **Off** unless `update_check: true`. `update_repo: <you>/eforms-form1` points the check, git fetch and ZIP download at **your fork** |
 | **Release integrity** | Tags are annotated but unsigned; whatever is tagged gets installed | `update_verify_tag: true` means a git update only moves to a tag that `git verify-tag` accepts (one **you** signed). A ZIP install can't be checked, so it is refused |
-| **Python packages** | `requirements.txt` has no versions, so each install takes the newest from PyPI. That already pulls PyMuPDF 2.x and with it onnxruntime, numpy and networkx | `requirements.lock` pins every package and dependency to one version and its SHA-256. The installers and the updater use `pip --require-hashes`. `tools/lock.sh` regenerates it |
+| **Python packages** | `requirements.txt` has no versions, so each install takes the newest from PyPI. That already pulls PyMuPDF 2.x and with it onnxruntime, numpy and networkx | `requirements.lock` pins every package and dependency to one version and its SHA-256. The installers and the updater use `pip --require-hashes`. `tools/lock.sh` regenerates it. `pymupdf<2` keeps PyMuPDF on 1.x: 10 fewer packages, no onnxruntime, and the full suite passes on it |
 | **Personal folders** | Default permissions (usually readable by other accounts on Mac/Linux) | At every start: `umask 077`, and `data/ out/ forms/ .browser-profile/ .update-backup/` set to owner-only (0700 for folders, 0600 for files). Symlinks are not followed |
 | **Phone page** | Plain HTTP on every interface (0.0.0.0), with the key in the URL | `phone_host` (or `ATF_PHONE_HOST`) binds it to one address, e.g. your **Tailscale IP**, so it travels only inside WireGuard. The menu warns when it's plain Wi-Fi |
 | **`.claude/settings.json`** | Points to a hook script that isn't in the repo, so opening the folder in Claude Code blocks every tool | Removed |
@@ -48,8 +48,9 @@ Either works. On the Framework, the **Practice run** (step 6) is required before
    ```bash
    git clone https://github.com/YOURUSER/eforms-form1.git ~/eforms-form1
    cd ~/eforms-form1
-   git am /path/to/hardening.patch        # or: git pull /path/to/hardening.bundle hardening
-   git push origin main
+   git checkout -B main v1.6.3            # the released code: upstream main already has unreleased work on top
+   git am /path/to/eforms-form1-hardening-v1.6.3.patch
+   git push -f origin main
    ```
 3. Add the upstream remote, with its tags kept in their own namespace so they never collide with yours:
    ```bash
@@ -104,8 +105,9 @@ pinned hash is refused. The installer's own uv download was already SHA-256-pinn
    table, and **never signs**. Then remove `TEST1` and delete the draft in eForms.
 4. Your first real batch: **one** suppressor. Check the read-back before entering the emailed code and PIN.
 
-Not covered: **SBR Form 1s are not filed by this tool** (only read back from approvals). File those by hand in
-eForms.
+Not covered in v1.6.3: **SBR Form 1s are not filed by the release** (only read back from approvals). Upstream `main`
+added SBR/SBS/AOW filing on 2026-11-25, still unreleased. Take it through step 8 once it ships in a release; until
+then, file SBRs by hand in eForms.
 
 ## 7. Phone page (optional)
 
