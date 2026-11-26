@@ -7,6 +7,7 @@ link carries a random key made for this run, and every request without it is ref
 Nothing goes to the internet; the page loads nothing from anywhere else.
 """
 import hmac
+import ipaddress
 import json
 import secrets
 import socket
@@ -123,15 +124,46 @@ def make_handler(key, on_event=lambda text: None):
     return Handler
 
 
-def start(port=PORT, on_event=lambda text: None, host="0.0.0.0"):
-    """Start serving in a background thread. Returns (server, link). Stop with server.shutdown()."""
+TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale (CGNAT) addresses: WireGuard-encrypted to the phone
+
+
+def configured_host():
+    """Hardened: the one address to listen on, from ATF_PHONE_HOST or `phone_host` in data/trust.yaml (e.g. this
+    computer's Tailscale address, so the page is only reachable over the encrypted tailnet), or None (every
+    interface, as before). ValueError if it isn't an IP address."""
+    import os
+    value = os.environ.get("ATF_PHONE_HOST") or ""
+    if not value:
+        try:
+            value = str((atf.load_trust() or {}).get("phone_host") or "")
+        except Exception:
+            value = ""
+    value = value.strip()
+    if not value:
+        return None
+    return str(ipaddress.ip_address(value))
+
+
+def encrypted(link):
+    """True when the link's address is a tailnet one (the plain-HTTP page then travels inside WireGuard)."""
+    try:
+        return ipaddress.ip_address(urlparse(link).hostname) in TAILNET or urlparse(link).hostname == "127.0.0.1"
+    except ValueError:
+        return False
+
+
+def start(port=PORT, on_event=lambda text: None, host=None):
+    """Start serving in a background thread. Returns (server, link). Stop with server.shutdown().
+    host: None = configured_host(), else every interface (0.0.0.0)."""
+    if host is None:
+        host = configured_host() or "0.0.0.0"
     key = secrets.token_urlsafe(16)
     try:
         server = ThreadingHTTPServer((host, port), make_handler(key, on_event))
     except OSError:  # the usual port is taken: any free one
         server = ThreadingHTTPServer((host, 0), make_handler(key, on_event))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    address = "127.0.0.1" if host == "127.0.0.1" else lan_address()
+    address = lan_address() if host == "0.0.0.0" else host
     return server, f"http://{address}:{server.server_address[1]}/?k={key}"
 
 
@@ -151,6 +183,9 @@ def cmd_serve(args):
     server, link = start(on_event=lambda text: print(f"  phone: {text}"))
     print(qr_text(link) or "(Run the installer again to show a QR code here.)")
     print(f"Open on your phone (same Wi-Fi): {link}\nCtrl-C stops it.")
+    if not encrypted(link):
+        print("Note: this page is plain HTTP: anyone on this Wi-Fi could read it. Set phone_host to this computer's "
+              "Tailscale address (HARDENING.md) to keep it on the encrypted tailnet.")
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

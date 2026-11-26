@@ -18,6 +18,13 @@ CUR = atf.__version__
 NEXT = ".".join(map(str, (*update.parse(CUR)[:2], update.parse(CUR)[2] + 1)))
 
 
+@pytest.fixture(autouse=True)
+def check_on_by_default(monkeypatch):
+    """These tests are about the check and updates themselves: run them with the check on unless a test turns it off
+    (the hardened default is off: test_hardened_* below)."""
+    monkeypatch.setattr(update, "DEFAULT_CHECK", True)
+
+
 def release_json(version=NEXT, **over):
     return json.dumps({"tag_name": f"v{version}", "body": "## Fixed\n- a thing", "draft": False, "prerelease": False,
                        "html_url": f"https://github.com/SK360/eforms-form1/releases/tag/v{version}", **over}).encode()
@@ -360,3 +367,76 @@ def test_cli_check_and_update(configured, github, capsys, monkeypatch):
     assert "Not updated." in capsys.readouterr().out
     update.cmd_update(SimpleNamespace(check=False, yes=True))
     assert f"Updated to {NEXT}." in capsys.readouterr().out
+
+
+# ---------- hardened fork ----------
+def _set(**settings):
+    t = atf.load_trust()
+    t.update(settings)
+    ui._save_settings(t)
+
+
+def test_hardened_check_is_off_unless_turned_on(configured, github, monkeypatch):
+    monkeypatch.setattr(update, "DEFAULT_CHECK", False)
+    gh = github(release=release_json())
+    assert update.enabled({}) is False and update.check_in_background() is None and update.available() is None
+    assert gh["asked"] == []                                                      # nothing asked of GitHub
+    _set(update_check=True)
+    assert update.enabled() is True
+
+
+def test_hardened_update_repo_points_everything_at_the_fork(configured, github):
+    gh = github(release=None)
+    _set(update_repo="alexr/eforms-form1")
+    api, git_url, zip_url = update._urls()
+    assert api == "https://api.github.com/repos/alexr/eforms-form1/releases/latest"
+    assert git_url == "https://github.com/alexr/eforms-form1.git"
+    assert zip_url.format(tag="v1.0.0") == "https://github.com/alexr/eforms-form1/archive/refs/tags/v1.0.0.zip"
+    update.check(force=True)
+    assert gh["asked"] == [api]
+
+
+@pytest.mark.parametrize("bad", ["alexr", "../x/y", "a/b/c", "alexr/x.git", "https://github.com/a/b"])
+def test_hardened_update_repo_must_be_owner_slash_name(configured, bad):
+    _set(update_repo=bad)
+    with pytest.raises(update.UpdateError, match="update_repo"):
+        update.repo()
+
+
+def test_hardened_lock_installs_with_hashes(configured, github, monkeypatch):
+    app = zip_app()
+    lock = "rich==15.0.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
+    github(release=release_json(), zip=fake_zip(files={"requirements.lock": lock}))
+    ran = []
+    monkeypatch.setattr(update, "_run", lambda *a: ran.append(a[:6] if a[1] == "pip" else a))
+    assert update.apply(update.check())["packages"] is True
+    assert ran[0] == ("-m", "pip", "install", "--quiet", "--require-hashes", "-r")
+    assert (app / "requirements.lock").read_text() == lock
+
+
+def test_hardened_same_lock_installs_nothing(configured, github, monkeypatch):
+    app = zip_app()
+    lock = "rich==15.0.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
+    (app / "requirements.lock").write_text(lock)
+    github(release=release_json(), zip=fake_zip(files={"requirements.lock": lock, "requirements.txt": "rich\nother\n"}))
+    monkeypatch.setattr(update, "_run", lambda *a: pytest.fail("pip ran although the lock is the same"))
+    assert update.apply(update.check())["packages"] is False
+
+
+def test_hardened_unsigned_tag_is_refused(configured, github, upstream, monkeypatch):
+    github(release=release_json())
+    _set(update_verify_tag=True)
+    head = git(upstream, "rev-parse", "HEAD")
+    with pytest.raises(update.UpdateError, match="isn't signed"):
+        update.apply(update.check())
+    assert git(upstream, "rev-parse", "HEAD") == head
+    assert f"v{NEXT}" not in git(upstream, "tag").split()                         # the unverified tag isn't kept
+
+
+def test_hardened_zip_install_refused_when_tags_must_be_signed(configured, github):
+    app = zip_app()
+    github(release=release_json(), zip=fake_zip())
+    _set(update_verify_tag=True)
+    with pytest.raises(update.UpdateError, match="can't be checked for a signature"):
+        update.apply(update.check())
+    assert "old menu" in (app / "src/ui.py").read_text()

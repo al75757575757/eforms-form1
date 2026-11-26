@@ -138,7 +138,13 @@ if [ "$HAVE_VENV" = 0 ]; then
   fi
 fi
 .venv/bin/python -m pip install --quiet --upgrade pip
-.venv/bin/python -m pip install --quiet -r requirements.txt
+# Hardened: requirements.lock pins every package (and its dependencies) to an exact version and SHA-256, so a new or
+# tampered release on PyPI can't slip in. requirements.txt is only the fallback when there is no lock.
+if [ -f requirements.lock ]; then
+  .venv/bin/python -m pip install --quiet --require-hashes -r requirements.lock
+else
+  .venv/bin/python -m pip install --quiet -r requirements.txt
+fi
 .venv/bin/python -m playwright install chromium
 
 # Linux: Chromium also needs some system libraries that a fresh machine may not have. Playwright installs them on

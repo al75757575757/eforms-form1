@@ -55,6 +55,39 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA, OUT, FORMS = ROOT / "data", ROOT / "out", ROOT / "forms"
 PROFILE = ROOT / ".browser-profile"
 EFORMS_URL = "https://eforms.atf.gov/"
+# Folders that hold personal records: settings, inventory, signed 5320.23s, approval PDFs (name and address), the
+# eForms browser session (cookies) and old program copies. Hardened: owner-only on Mac/Linux (make_private()).
+PRIVATE_DIRS = ("data", "out", "forms", ".browser-profile", ".update-backup")
+
+
+def make_private(root=None):
+    """Mac/Linux: new files owner-only (umask 077) and each personal folder (and every folder and file under it)
+    owner-only, so another account or a process running as another user can't read them. Windows: nothing (files
+    under your user profile already have per-user ACLs; see HARDENING.md). Returns the folders fixed; never raises."""
+    if os.name == "nt":
+        return []
+    os.umask(0o077)
+    fixed = []
+    base = Path(root) if root else ROOT
+    for name in PRIVATE_DIRS:
+        top = base / name
+        if not top.is_dir() or top.is_symlink():
+            continue
+        try:
+            # The browser profile is thousands of files Chromium already makes owner-only: its folder is enough.
+            for path in [top] if name == ".browser-profile" else [top, *top.rglob("*")]:
+                if path.is_symlink():
+                    continue
+                st = path.stat().st_mode & 0o777
+                want = st & 0o700 if path.is_file() else 0o700
+                if path.is_dir() or st & 0o077:
+                    if st != want:
+                        os.chmod(path, want)
+                        if path == top:
+                            fixed.append(name)
+        except OSError:
+            continue
+    return fixed
 
 
 # ---------- Output hooks (src/ui.py swaps these for the menu's styled output) ----------
@@ -3725,7 +3758,9 @@ def main():
     p = sub.add_parser("export", help="write the inventory to out/inventory_<date>.xlsx"); p.set_defaults(fn=lambda a: print("wrote", export_inventory()))
     p = sub.add_parser("check-approved", help="read-only: compare approved Form 1s on eForms with your records"); p.add_argument("--import-unknown", action="store_true", help="also add approved suppressors missing from your inventory, and record suppressors in process on eForms (filed by hand) as filed"); p.set_defaults(fn=cmd_check_approved)
     p = sub.add_parser("fill-form1"); p.add_argument("row", type=int, nargs="?"); p.add_argument("--force", action="store_true", help="allow re-filing a row already marked filed"); p.add_argument("--all", action="store_true", help="loop through every unfiled row in one browser session"); p.add_argument("--count", type=int, help="loop through at most N unfiled rows"); p.add_argument("--dry", action="store_true", help="print the steps with their values; no browser"); p.add_argument("--capture", action="store_true"); p.add_argument("--submit", action="store_true", help="opt-in: tick certification and Sign & Submit, then wait for you to enter the emailed code and PIN"); p.add_argument("--auto-affirm", action="store_true", help="click the 'I affirm' popup for you (your affirmation)"); p.add_argument("--skip-ssn", action="store_true", help="don't pause for you to type your SSN (optional field; may delay processing)"); p.add_argument("--cleo", action="store_true", help="after the batch, save each filed Form 1's CLEO copy to out/cleo/ (read-only)"); p.set_defaults(fn=cmd_fill_form1)
-    a = ap.parse_args(); a.fn(a)
+    a = ap.parse_args()
+    make_private()
+    a.fn(a)
 
 
 if __name__ == "__main__":

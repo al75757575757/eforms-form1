@@ -82,7 +82,11 @@ if not exist .venv\Scripts\python.exe (
 
 :packages
 .venv\Scripts\python.exe -m pip install --quiet --upgrade pip || goto :fail
-.venv\Scripts\python.exe -m pip install --quiet -r requirements.txt || goto :fail
+if exist requirements.lock (
+  .venv\Scripts\python.exe -m pip install --quiet --require-hashes -r requirements.lock || goto :fail
+) else (
+  .venv\Scripts\python.exe -m pip install --quiet -r requirements.txt || goto :fail
+)
 .venv\Scripts\python.exe -m playwright install chromium || goto :fail
 if not exist data mkdir data
 if not exist out mkdir out

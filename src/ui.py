@@ -321,7 +321,10 @@ def phone_flow():
         con.print(Panel((escape(qr) if qr else "") + f"\nScan it with your phone's camera, or open:\n[bold]{escape(link)}[/]\n\n"
                         "Your phone must be on the same Wi-Fi. The page can mark approved suppressors built (or clear that);\n"
                         "everything else is view only. The link stops working when you press Enter here.\n"
-                        "[dim]Safari: Share > Add to Home Screen. If nothing loads, allow Python through the firewall.[/]",
+                        "[dim]Safari: Share > Add to Home Screen. If nothing loads, allow Python through the firewall.[/]"
+                        + ("" if phone.encrypted(link) else
+                           "\n[yellow]Plain HTTP: anyone on this Wi-Fi could read the page. Set phone_host to your Tailscale "
+                           "address to keep it on the encrypted tailnet (HARDENING.md).[/]"),
                         title="Your inventory on your phone", border_style="cyan", expand=False))
         con.input("[dim]Press Enter to stop sharing…[/] ")
     finally:
@@ -1998,6 +2001,7 @@ if __name__ == "__main__":
         sys.argv[0] = "atf"
         atf.main()
     else:
+        atf.make_private()
         try:
             menu()
         except KeyboardInterrupt:

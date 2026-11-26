@@ -205,7 +205,7 @@ def test_individual_settings_menu(configured, answers, screen):
     ui.menu()
     assert seen["menu"] == ["All settings (you, your answers, CLEO, firearm, files)", "CLEO packet after each batch (on)",
                             "Internal control number on eForms (the serial)", "Where your inventory lives (this computer)", "Backups (only on this computer)",
-                            "New versions (tell me when one is out)",
+                            "New versions (off)",  # hardened fork: off unless turned on
                             "Check my setup (files, templates, browser; no eForms)", "Back"]
     assert answers.asked[2][1] == "Who files the Form 1s?"
 

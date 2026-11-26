@@ -13,6 +13,15 @@ Update (always the user's yes; never while a row is pending or a filing result w
     src/atf.py says the version asked for), then each program file that differs is replaced; the old one is copied to
     .update-backup/<old version>/ first, and any failure puts every file back. Personal folders (data/, forms/,
     out/, .browser-profile/, .venv/, .uv/) are never written, even if a ZIP had them. Files a release deleted stay.
+Hardened fork (see HARDENING.md):
+  - The daily check is OFF unless `update_check: true` (DEFAULT_CHECK). Updates are a supply-chain path into the
+    program that drives your signed filings, so nothing is fetched unless you turn it on.
+  - `update_repo: owner/name` in data/trust.yaml points the check, the git fetch and the ZIP download at YOUR fork
+    (where you merge upstream releases after reading them) instead of SK360/eforms-form1.
+  - `update_verify_tag: true`: a git update only moves to a tag that `git verify-tag` accepts (a tag you signed, e.g.
+    with your YubiKey); ZIP installs can't be checked, so they are refused.
+  - When a release has requirements.lock (pinned versions + SHA-256 hashes), packages are installed from it with
+    pip --require-hashes; requirements.txt is only used when there is no lock.
 Packages first: when the release's requirements.txt differs, pip install -r (the new list) + playwright install
 chromium run BEFORE any program file changes, so a failed install leaves this folder as it was (never new code on
 old packages, which might not start). Then the menu restarts itself (Windows: the user starts it again). A different inventory-server API in the new remote.py = a reminder to update the server.
@@ -39,6 +48,8 @@ ZIP_HOSTS = ("github.com", "codeload.github.com")  # where the ZIP may come from
 APP = atf.ROOT  # the helper's folder (tests point it at a temp folder)
 EVERY = timedelta(hours=20)  # check at most this often
 MAX_ZIP = 60 * 1024 * 1024
+DEFAULT_CHECK = False  # hardened: no update check unless `update_check: true` in data/trust.yaml
+_REPO_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
 # Never written by an update, whatever a ZIP contains: the user's records, their browser session, the Python env.
 PERSONAL = ("data", "out", "forms", ".browser-profile", ".venv", ".uv", ".git", ".update-backup", "CLAUDE.local.md")
 SKIP_PARTS = (".venv", ".uv", "__pycache__", ".pytest_cache", ".DS_Store")
@@ -53,6 +64,37 @@ def parse(v):
     """'v1.2.10' -> (1, 2, 10); None if it isn't a plain release number."""
     m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
     return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _settings():
+    try:
+        return atf.load_trust() or {}
+    except Exception:
+        return {}
+
+
+def repo():
+    """owner/name the updates come from: `update_repo` (your fork) or the upstream REPO. UpdateError if malformed."""
+    name = str(_settings().get("update_repo") or "").strip()
+    if not name:
+        return REPO
+    if not _REPO_NAME.fullmatch(name) or name.endswith((".", ".git")):
+        raise UpdateError(f"update_repo in data/trust.yaml isn't a GitHub owner/name: {name!r}")
+    return name
+
+
+def _urls():
+    """(latest-release API, git URL, ZIP URL template) for repo(). The module constants when it's the upstream one
+    (tests point those at fakes)."""
+    name = repo()
+    if name == REPO:
+        return LATEST_API, REPO_URL, ZIP_URL
+    return (f"https://api.github.com/repos/{name}/releases/latest", f"https://github.com/{name}.git",
+            "https://github.com/" + name + "/archive/refs/tags/{tag}.zip")
+
+
+def verify_tags():
+    return _settings().get("update_verify_tag") is True
 
 
 def newer(latest, current=None):
@@ -79,7 +121,7 @@ def _get(url, limit=1024 * 1024, timeout=5):
 
 def fetch_latest():
     """{'version': '1.2.5', 'tag': 'v1.2.5', 'notes': ..., 'url': ...} for the newest release; UpdateError if unknown."""
-    body, _ = _get(LATEST_API)
+    body, _ = _get(_urls()[0])
     try:
         r = json.loads(body.decode("utf-8"))
     except ValueError:
@@ -88,7 +130,7 @@ def fetch_latest():
     if r.get("draft") or r.get("prerelease") or not parse(tag):
         raise UpdateError("no released version found on GitHub")
     return {"version": ".".join(map(str, parse(tag))), "tag": tag, "notes": str(r.get("body") or "")[:20000],
-            "url": str(r.get("html_url") or f"https://github.com/{REPO}/releases/tag/{tag}")}
+            "url": str(r.get("html_url") or f"https://github.com/{repo()}/releases/tag/{tag}")}
 
 
 def _cache():
@@ -113,18 +155,21 @@ def _write_cache(d):
 
 
 def enabled(trust=None):
-    """The start-up check is on unless `update_check: false` (an absent or unreadable trust.yaml = on)."""
+    """Hardened: the start-up check is off unless `update_check: true` (DEFAULT_CHECK when absent)."""
     try:
         t = trust if trust is not None else atf.load_trust()
     except Exception:
         t = {}
-    return (t or {}).get("update_check", True) is not False
+    value = (t or {}).get("update_check", DEFAULT_CHECK)
+    return value is True
 
 
 def _due(c):
     try:
+        if c.get("repo", REPO) != repo():  # update_repo changed: the last answer was about another repository
+            return True
         return not c.get("latest") or datetime.now() - datetime.fromisoformat(c.get("checked", "")) >= EVERY
-    except ValueError:
+    except (ValueError, UpdateError):
         return True
 
 
@@ -138,7 +183,7 @@ def check(force=False):
         latest = fetch_latest()
     except UpdateError:
         return c.get("latest")  # last answer known (if any); asked again next time
-    _write_cache({"checked": datetime.now().isoformat(timespec="seconds"), "latest": latest})
+    _write_cache({"checked": datetime.now().isoformat(timespec="seconds"), "latest": latest, "repo": repo()})
     return latest
 
 
@@ -208,12 +253,22 @@ def _git_prepare(tag):
     branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if branch not in ("main", "HEAD"):  # HEAD = a tag checked out (detached)
         raise UpdateError(f"this folder is on branch {branch}, not main: switch back (git switch main) to update")
-    r = _git("fetch", "--quiet", "--force", REPO_URL, f"refs/tags/{tag}:refs/tags/{tag}", check=False)
+    r = _git("fetch", "--quiet", "--force", _urls()[1], f"refs/tags/{tag}:refs/tags/{tag}", check=False)
     if r.returncode:
         raise UpdateError(f"couldn't download {tag} with git: {(r.stderr or r.stdout).strip()[:300]}")
+    if verify_tags():
+        v = _git("verify-tag", tag, check=False)
+        if v.returncode:
+            _git("tag", "-d", tag, check=False)  # don't leave an unverified tag behind
+            raise UpdateError(f"{tag} isn't signed by a key you trust (git verify-tag failed: "
+                              f"{((v.stderr or v.stdout).strip().splitlines() or ['no signature'])[-1][:200]}); not updated")
     if _git("merge-base", "--is-ancestor", "HEAD", tag, check=False).returncode:
         raise UpdateError(_NOT_FF.format(tag=tag))
-    r = _git("show", f"{tag}:requirements.txt", check=False)
+    return _git_file(tag, "requirements.txt"), _git_file(tag, "requirements.lock")
+
+
+def _git_file(tag, rel):
+    r = _git("show", f"{tag}:{rel}", check=False)
     return b"" if r.returncode else r.stdout.encode("utf-8").replace(b"\r\n", b"\n")
 
 
@@ -261,7 +316,10 @@ def _read_zip(data, version):
 
 def _zip_download(tag, version):
     """The tag's program files, downloaded and checked (nothing in the folder changes yet)."""
-    data, final = _get(ZIP_URL.format(tag=tag), limit=MAX_ZIP, timeout=120)
+    if verify_tags():
+        raise UpdateError("update_verify_tag is on, and a ZIP download can't be checked for a signature: "
+                          "use a git checkout of your fork (git clone), or update by hand")
+    data, final = _get(_urls()[2].format(tag=tag), limit=MAX_ZIP, timeout=120)
     from urllib.parse import urlparse
     if urlparse(final).hostname not in ZIP_HOSTS or urlparse(final).scheme != "https":
         raise UpdateError(f"the download came from an unexpected place ({urlparse(final).hostname})")
@@ -330,16 +388,17 @@ def _run(*args):
         raise UpdateError(f"{' '.join(args[:3])} failed: {(r.stderr or r.stdout).strip()[-500:]}")
 
 
-def _install_packages(reqs, say):
+def _install_packages(reqs, say, locked=False):
     """pip install the new version's requirements (its text, from a temp file: this folder's own requirements.txt
-    is still the old one) and Chromium. UpdateError if either fails; the caller hasn't changed any program file."""
+    is still the old one) and Chromium. locked = reqs is a requirements.lock: every package pinned and hash-checked
+    (--require-hashes). UpdateError if either fails; the caller hasn't changed any program file."""
     import tempfile
     fd, tmp = tempfile.mkstemp(prefix="atf-requirements-", suffix=".txt")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(reqs)
         say("Installing the Python packages the new version needs…")
-        _run("-m", "pip", "install", "--quiet", "-r", tmp)
+        _run("-m", "pip", "install", "--quiet", *(["--require-hashes"] if locked else []), "-r", tmp)
         say("Updating the browser (Chromium)…")
         _run("-m", "playwright", "install", "chromium")
     except UpdateError as e:
@@ -363,18 +422,25 @@ def apply(release, say=lambda text: None):
     if problems:
         raise UpdateError("not now: " + "; ".join(problems))
     reqs, api = _read("requirements.txt"), _api(_read("src/remote.py").decode("utf-8", "replace"))
+    lock = _read("requirements.lock")
     how = kind()
     if how == "git":
         say(f"Getting {tag} with git…")
-        new_reqs = _git_prepare(tag)
+        new_reqs, new_lock = _git_prepare(tag)
     else:
         say(f"Downloading {tag} from GitHub…")
         files = _zip_download(tag, version)
         new_reqs = files.get("requirements.txt", (reqs, False))[0].replace(b"\r\n", b"\n")
+        new_lock = files.get("requirements.lock", (b"", False))[0].replace(b"\r\n", b"\n")
     # Packages BEFORE the program files: if they can't be installed, nothing here has changed yet.
-    packages = bool(new_reqs.strip()) and new_reqs != reqs
-    if packages:
-        _install_packages(new_reqs, say)
+    if new_lock.strip():  # pinned + hashed: install exactly that whenever it changed
+        packages = new_lock != lock
+        if packages:
+            _install_packages(new_lock, say, locked=True)
+    else:
+        packages = bool(new_reqs.strip()) and new_reqs != reqs
+        if packages:
+            _install_packages(new_reqs, say)
     say(f"Putting version {version} in place…")
     if how == "git":
         _git_merge(tag)
