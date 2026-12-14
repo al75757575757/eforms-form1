@@ -3384,19 +3384,33 @@ def _ssn_field(page):
     return found[0][1] if len(found) == 1 else None
 
 
-def _fill_ssn(page, digits):
-    """Type the SSN into its box (key by key, for input masks) and check what the box kept. True when it holds exactly
-    those 9 digits; otherwise the box is emptied and False (the caller falls back to the manual pause)."""
-    loc = _ssn_field(page)
+def _fill_ssn(page, digits, wait_ms=6000, settle_ms=1200, tries=3):
+    """Type the SSN into its box (key by key, for input masks) and check what the box kept. The popup is still
+    rendering when this step comes up (it follows the fingerprint dialog), so: wait up to wait_ms for exactly one SSN
+    box, type, let the page settle for settle_ms, and read it back; a box the page emptied or changed meanwhile is
+    typed again (tries in all). True when it holds exactly those 9 digits; otherwise the box is emptied and False
+    (the caller falls back to the manual pause)."""
+    loc, waited = None, 0
+    while loc is None and waited <= wait_ms:
+        loc = _ssn_field(page)
+        if loc is None:
+            page.wait_for_timeout(250)
+            waited += 250
     if loc is None:
         return False
+    for _ in range(tries):
+        try:
+            loc.wait_for(state="visible", timeout=3000)
+            page.wait_for_timeout(400)  # the box is shown; let its handlers attach before typing
+            loc.click()
+            loc.fill("")
+            loc.press_sequentially(digits, delay=60)
+            page.wait_for_timeout(settle_ms)  # a late re-render can wipe what was typed: check after it
+            if re.sub(r"\D", "", loc.input_value()) == digits:
+                return True
+        except Exception:
+            page.wait_for_timeout(500)
     try:
-        loc.click()
-        loc.fill("")
-        loc.press_sequentially(digits, delay=60)
-        page.wait_for_timeout(300)
-        if re.sub(r"\D", "", loc.input_value()) == digits:
-            return True
         loc.fill("")
     except Exception:
         pass

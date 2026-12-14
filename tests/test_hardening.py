@@ -248,3 +248,25 @@ def test_ssn_box_found_in_its_row_like_eforms(monkeypatch):
     finally:
         atf.set_ssns({})
         pw.stop()
+
+
+def test_ssn_waits_for_a_late_box_and_retypes_after_a_rerender(monkeypatch):
+    """The popup draws the SSN row late, and a re-render wipes what was typed once: wait, type, check, type again."""
+    said, asked = [], []
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: said.append(text))
+    monkeypatch.setattr(atf, "ask", lambda prompt: asked.append(prompt) or "")
+    pw, page = _page_with("""<fieldset id=f></fieldset><script>
+        setTimeout(() => {
+          document.getElementById('f').innerHTML = '<div class="row"><div class="col-sm-4"><label>SSN</label></div>' +
+            '<div class="col-sm-5"><input id=box maxlength=11></div></div>';
+          let wiped = false;
+          document.getElementById('box').addEventListener('input', e => {
+            if (!wiped) { wiped = true; setTimeout(() => { e.target.value = ''; }, 400); } });
+        }, 1500);</script>""")
+    try:
+        atf.set_ssns({"1": "123456789"})
+        atf._run_steps(page, PAUSE, {}, False, [])
+        assert page.locator("#box").input_value() == "123456789" and asked == []
+    finally:
+        atf.set_ssns({})
+        pw.stop()

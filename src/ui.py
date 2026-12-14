@@ -711,7 +711,8 @@ def file_flow(indices=None, force=False):
         "and you authorize the script to tick the certification and click Sign & Submit for each one,\n"
         "only after every read-back check and the portal's validation pass. You still enter the code and PIN.",
         title="Confirm", border_style="cyan", expand=False))
-    if not questionary.confirm("Confirm and open the browser?", default=False, auto_enter=False).ask():
+    # Hardened fork, at the user's request: Enter = yes here (the code and PIN for each form are still typed by hand)
+    if not questionary.confirm("Confirm and open the browser?", default=True, auto_enter=False).ask():
         return
     opts = SimpleNamespace(dry=False, submit=True, auto_affirm=True, skip_ssn=not ssn, capture=False, force=force, cleo=True,
                            ssns=ssns)

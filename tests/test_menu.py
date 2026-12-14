@@ -79,6 +79,7 @@ def test_declining_confirmation_opens_no_browser(configured, answers, screen, mo
     ui.menu()
     assert atf.load_rows()[0]["status"] == ""
     assert answers.kw["Confirm and open the browser?"]["auto_enter"] is False   # 'y' alone doesn't start it: Enter does
+    assert answers.kw["Confirm and open the browser?"]["default"] is True      # hardened fork: Enter = yes
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses a POSIX pseudo-terminal")
