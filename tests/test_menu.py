@@ -57,7 +57,7 @@ def test_file_with_another_responsible_person(configured, portal, answers, scree
     assert "Responsible persons: you + 1 other (Co-Trustee), each with their 5320.23 dated today" in out
     assert "5320.23s generated" in out and "(2 per form)" in out
     assert "Jane" not in out and "Roe" not in out                              # screenshot-safe: titles, no names
-    assert [m for k, m in answers.asked if k == "confirm"][0].startswith("Type the SSNs (yours and each other")
+    assert [m for k, m in answers.asked if k == "confirm"][0].startswith("Fill in the SSNs (yours and each other")
     assert (atf.OUT / "5320.23_S1.jane-roe.pdf").exists() and atf.load_rows()[0]["status"] == "filed"
 
 

@@ -3332,6 +3332,70 @@ def _other_rp_context(person, n, item):
 _current_step = ""
 _recent_steps = []  # the last steps run (with their values), saved with a failing page
 
+# Hardened fork: SSNs typed once per batch (menu "File"), held only here, in memory, for that batch: {rp_n: digits}.
+# Never written to settings, out/, logs or the step list; a page saved on a failure has them blanked (_redact).
+_ssns = {}
+_SSN = re.compile(r"(?!000|666|9)\d{3}-?(?!00)\d{2}-?(?!0000)\d{4}")
+
+
+def valid_ssn(text):
+    """The 9 digits of an SSN typed as 123-45-6789 or 123456789 (not 000/666/9xx area, 00 group, 0000 serial), or None."""
+    t = str(text or "").strip().replace(" ", "")
+    return t.replace("-", "") if _SSN.fullmatch(t) and (t.count("-") in (0, 2)) else None
+
+
+def set_ssns(ssns):
+    """Hold this batch's SSNs ({"1": digits for you, "2".. for other responsible persons}); set_ssns({}) forgets them."""
+    _ssns.clear()
+    _ssns.update({str(k): v for k, v in (ssns or {}).items() if v})
+
+
+def _redact(text):
+    """text with this batch's SSNs (any spacing/dashes) and anything SSN-shaped replaced by [SSN]."""
+    for d in _ssns.values():
+        text = re.sub(r"[-\s]?".join(d), "[SSN]", text)
+    return re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[SSN]", text)
+
+
+_SSN_FIELD = ("input[id*=ssn i], input[name*=ssn i], input[formcontrolname*=ssn i], input[id*=social i], "
+              "input[name*=social i], input[formcontrolname*=social i], input[aria-label*=ssn i], "
+              "input[aria-label*='social security' i], input[placeholder*=ssn i]")
+
+
+def _ssn_field(page):
+    """The one visible SSN box on the open popup, or None when there isn't exactly one (then you type it by hand)."""
+    found = []
+    for loc in (page.locator(_SSN_FIELD), page.get_by_label(re.compile(r"\bSSN\b|social security", re.I))):
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            try:
+                if el.is_visible() and el.is_editable() and el.evaluate("e => e.tagName") == "INPUT":
+                    key = el.evaluate("e => e.id || e.name || e.outerHTML.slice(0, 120)")
+                    if key not in [k for k, _ in found]:
+                        found.append((key, el))
+            except Exception:
+                continue
+    return found[0][1] if len(found) == 1 else None
+
+
+def _fill_ssn(page, digits):
+    """Type the SSN into its box (key by key, for input masks) and check what the box kept. True when it holds exactly
+    those 9 digits; otherwise the box is emptied and False (the caller falls back to the manual pause)."""
+    loc = _ssn_field(page)
+    if loc is None:
+        return False
+    try:
+        loc.click()
+        loc.fill("")
+        loc.press_sequentially(digits, delay=60)
+        page.wait_for_timeout(300)
+        if re.sub(r"\D", "", loc.input_value()) == digits:
+            return True
+        loc.fill("")
+    except Exception:
+        pass
+    return False
+
 
 def _run_steps(page, steps, ctx_vals, dry, bad, skip_tags=()):
     """Execute mapping steps. Raises on failure; read-back mismatches are appended to `bad`.
@@ -3389,7 +3453,15 @@ def _run_steps(page, steps, ctx_vals, dry, bad, skip_tags=()):
         elif act == "check": _tick(page, sel)
         elif act == "click": loc.click()
         elif act == "upload": loc.set_input_files(val)
-        elif act == "pause": ask(f"  >> {str(s.get('note', 'Do this step manually in the browser')).format(**ctx_vals)} then press Enter... ")
+        elif act == "pause":
+            digits = _ssns.get(str(ctx_vals.get("rp_n") or "1")) if s.get("tag") == "ssn" else None
+            if digits and _fill_ssn(page, digits):
+                emit("step", "    SSN typed from this batch's entry (checked; not shown)")
+            else:
+                if digits:
+                    emit("warn", "Couldn't fill the SSN box by itself (no single SSN field found, or it didn't keep the "
+                                 "number): type it yourself this time.")
+                ask(f"  >> {str(s.get('note', 'Do this step manually in the browser')).format(**ctx_vals)} then press Enter... ")
         elif act == "expect":  # compare a read-only field against the intended value; never changes anything
             got = str(loc.count()) if s.get("count") else _shown_value(loc)  # count: how many elements match
             # exact: whole-value match (e.g. citizenship "US", which a token match would also find in "NON-US")
@@ -3528,11 +3600,12 @@ def _save_failure(page):
     try:
         OUT.mkdir(exist_ok=True)
         stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
-        _log_capture(OUT / f"failed_{stamp}.jsonl", {**_dump_page(page), "failed_step": _current_step, "last_steps": _recent_steps})
+        record = json.loads(_redact(json.dumps({**_dump_page(page), "failed_step": _current_step, "last_steps": _recent_steps})))
+        _log_capture(OUT / f"failed_{stamp}.jsonl", record)
         html = page.evaluate("""() => { const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
             const els = [...document.querySelectorAll('.modal, [role=dialog], .ui-dialog, [class*=modal]')].filter(vis);
             return els.filter(e => !els.some(o => o !== e && o.contains(e))).map(e => e.outerHTML).join('\\n<hr>\\n'); }""")
-        (OUT / f"failed_{stamp}.html").write_text(html or page.content(), encoding="utf-8")
+        (OUT / f"failed_{stamp}.html").write_text(_redact(html or page.content()), encoding="utf-8")
         emit("info", f"(this page was saved to out/failed_{stamp}.jsonl and .html, to fix the step)")
     except Exception as e:  # never let the record hide the failure itself
         emit("warn", f"could not save the failing page ({str(e).splitlines()[0] if str(e) else type(e).__name__})")
@@ -3646,6 +3719,7 @@ def file_rows(rows, todo, args):
     if not steps:
         sys.exit("data/mapping.yaml has no portal.steps yet; use `inspect` to find selectors.")
     skip = {"ssn"} if args.skip_ssn else ()
+    set_ssns({} if args.skip_ssn else getattr(args, "ssns", None))
     probs = settings_problems(trust)
     if probs:
         sys.exit("Settings incomplete (./atf > Settings):\n  " + "\n  ".join(probs))
@@ -3705,6 +3779,7 @@ def file_rows(rows, todo, args):
             _capture_loop(page, dest)
         ask("Press Enter to log out and close the browser... ")
     finally:  # runs on errors, sys.exit and Ctrl-C too: eForms allows one session, so always log out
+        set_ssns({})  # this batch's SSNs are forgotten with the session
         _shutdown(page, ctx, pw)
 
 

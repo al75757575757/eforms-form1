@@ -107,3 +107,112 @@ def test_the_lock_pins_every_package_with_a_hash():
               (ROOT / "requirements.txt").read_text().splitlines() if line.split("#")[0].strip()}
     wanted = {re.split(r"[<>=!~;\[ ]", w)[0] for w in wanted}
     assert wanted <= names, f"missing from the lock: {wanted - names}"
+
+
+# ---------- SSN typed once per batch (memory only) ----------
+from conftest import TICKED, add_other_rp, pick, queue  # noqa: E402
+
+FAKE = "123-45-6789"  # the test fixture's made-up SSN
+
+
+def test_valid_ssn():
+    assert atf.valid_ssn("123-45-6789") == atf.valid_ssn(" 123456789 ") == "123456789"
+    for bad in ("", "12-345-6789", "123-456789", "000-12-3456", "666-12-3456", "912-34-5678", "123-00-4567",
+                "123-45-0000", "12345678", "1234567890", "abc-de-fghi"):
+        assert atf.valid_ssn(bad) is None, bad
+
+
+def test_saved_failure_pages_have_no_ssn():
+    atf.set_ssns({"1": "123456789"})
+    try:
+        out = atf._redact('<input value="123-45-6789"> 123 45 6789 x123456789x 987-65-4321 phone 703-555-0100')
+    finally:
+        atf.set_ssns({})
+    assert "6789" not in out and "4321" not in out and out.count("[SSN]") == 4 and "703-555-0100" in out
+
+
+PAUSE = [{"action": "pause", "tag": "ssn", "note": "Type your SSN"}]
+
+
+def _page_with(html):
+    from playwright.sync_api import sync_playwright
+    pw = sync_playwright().start()
+    page = pw.chromium.launch().new_page()
+    page.set_content(html)
+    return pw, page
+
+
+def test_ssn_is_filled_into_a_masked_box_and_checked(monkeypatch):
+    said, asked = [], []
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: said.append(text))
+    monkeypatch.setattr(atf, "ask", lambda prompt: asked.append(prompt) or "")
+    pw, page = _page_with("""<div class=modal><label for=s1>SSN</label><input id=s1 maxlength=11>
+        <label for=s2>SSN</label><input id=s2 maxlength=11></div>
+        <script>for (const id of ['s1','s2']) document.getElementById(id).addEventListener('input', e => {   // a ###-##-#### mask
+          const d = e.target.value.replace(/\\D/g, '').slice(0, 9);
+          e.target.value = [d.slice(0, 3), d.slice(3, 5), d.slice(5)].filter(Boolean).join('-'); });</script>""")
+    try:
+        atf.set_ssns({"1": "123456789", "2": "234567890"})
+        page.evaluate("document.getElementById('s2').parentNode.removeChild(document.querySelector('[for=s2]'))")
+        page.evaluate("document.getElementById('s2').remove()")
+        atf._run_steps(page, PAUSE, {}, False, [])
+        assert page.locator("#s1").input_value() == "123-45-6789" and asked == []
+        assert any("SSN typed" in t for t in said) and not any("6789" in t for t in said)   # never on screen
+        atf._recent_steps[:] = []
+    finally:
+        atf.set_ssns({})
+        pw.stop()
+
+
+def test_no_single_ssn_box_falls_back_to_typing_it_yourself(monkeypatch):
+    said, asked = [], []
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: said.append(text))
+    monkeypatch.setattr(atf, "ask", lambda prompt: asked.append(prompt) or "")
+    pw, page = _page_with("<input id=ssnA><input id=ssnB>")                     # two candidates: not guessing
+    try:
+        atf.set_ssns({"1": "123456789"})
+        atf._run_steps(page, PAUSE, {}, False, [])
+        assert asked and "Type your SSN" in asked[0] and any("type it yourself" in t for t in said)
+        assert page.locator("#ssnA").input_value() == page.locator("#ssnB").input_value() == ""
+        page.set_content("<input id=ssn readonly>")                             # a box that won't take it
+        asked.clear()
+        atf._run_steps(page, PAUSE, {}, False, [])
+        assert asked
+        atf.set_ssns({})                                                        # nothing entered: the old pause
+        page.set_content("<input id=ssn>")
+        asked.clear()
+        atf._run_steps(page, PAUSE, {"rp_n": "2"}, False, [])
+        assert asked and page.locator("#ssn").input_value() == ""
+    finally:
+        atf.set_ssns({})
+        pw.stop()
+
+
+def test_menu_asks_each_ssn_once_and_forgets_them(configured, answers, screen, monkeypatch):
+    queue(("S1", "9"))
+    add_other_rp()
+    seen = {}
+
+    def fake_file_rows(rows, todo, opts):
+        seen["opts_ssns"] = dict(opts.ssns)
+        atf.set_ssns(opts.ssns)
+        seen["held"] = dict(atf._ssns)
+
+    monkeypatch.setattr(atf, "file_rows", fake_file_rows)
+    answers(pick("File 1 queued"), TICKED, True, FAKE, FAKE, "", True, lambda kw: "quit")
+    ui.menu()
+    out = screen.getvalue()
+    assert seen["opts_ssns"] == {"1": "123456789"}                              # the other person: left to type
+    assert atf._ssns == {}                                                      # forgotten after the batch
+    assert "filled in for 1 of 2; you type the rest on each form" in out and "6789" not in out
+    for f in list(atf.DATA.rglob("*")) + list(atf.OUT.rglob("*")):
+        if f.is_file() and f.suffix in (".yaml", ".csv", ".json", ".jsonl", ".txt"):
+            assert "123456789" not in f.read_text(errors="ignore") and "123-45-6789" not in f.read_text(errors="ignore")
+
+
+def test_mismatched_second_entry_stops_before_anything_opens(configured, answers, screen, monkeypatch):
+    queue(("S1", "9"))
+    monkeypatch.setattr(atf, "file_rows", lambda *a: pytest.fail("filed despite a mismatch"))
+    answers(pick("File 1 queued"), TICKED, True, FAKE, "123-45-6780", lambda kw: "quit")
+    ui.menu()
+    assert "They don't match" in screen.getvalue()

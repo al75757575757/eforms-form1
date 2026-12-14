@@ -662,10 +662,27 @@ def file_flow(indices=None, force=False):
     settings = _settings()
     others = atf.other_rps(settings)
     whose = "your SSN" if not others else "the SSNs (yours and each other responsible person's)"
-    ssn = questionary.confirm(f"Type {whose} on each form? (optional; leaving it blank may delay processing)",
+    ssn = questionary.confirm(f"Fill in {whose} on each form? (optional; leaving it blank may delay processing)",
                               default=False).ask()
     if ssn is None:
         return
+    ssns = {}
+    if ssn:  # hardened fork: typed once here, kept in memory for this batch only, filled into each form
+        con.print("  [dim]Typed once for this batch and filled into each form; kept in memory only, never saved.\n"
+                  "  Leave one empty to type it on each form yourself instead.[/]")
+        for n, title in enumerate(["you"] + [f"responsible person {k} ({p.get('title', '')})" for k, p in enumerate(others, 2)], 1):
+            got = questionary.password(f"  SSN for {title} (123-45-6789):",
+                                       validate=lambda t: not t.strip() or bool(atf.valid_ssn(t)) or "Not an SSN (123-45-6789)").ask()
+            if got is None:
+                return
+            if got.strip():
+                again = questionary.password("  Once more, to check:").ask()
+                if again is None:
+                    return
+                if atf.valid_ssn(again) != atf.valid_ssn(got):
+                    con.print("  [bold red]✖ They don't match; nothing filed.[/]")
+                    return pause()
+                ssns[str(n)] = atf.valid_ssn(got)
     today = date.today().strftime("%m/%d/%Y")
     individual = atf.applicant_type(settings) == "individual"
     for i in ([] if individual else indices):  # individuals file without a 5320.23
@@ -686,7 +703,7 @@ def file_flow(indices=None, force=False):
         f"Filing as: {'an individual (you)' if individual else 'your trust'}\n"
         + (f"Responsible persons: you + {len(others)} other{'s' if len(others) > 1 else ''} "
            f"({escape(', '.join(p.get('title', '') for p in others))}), each with their 5320.23 dated today\n" if others else "") +
-        f"SSN: {'you type it on each form' if ssn else 'left blank'}\n"
+        f"SSN: {_ssn_line(ssn, ssns, 1 + len(others))}\n"
         + _cleo_line(individual, cleo_made)
         + (_answers_line(settings) if individual else "") + "\n"
         "By confirming, you affirm that each is a legitimate Form 1 application (the portal's \"I affirm\"),\n"
@@ -696,11 +713,14 @@ def file_flow(indices=None, force=False):
         title="Confirm", border_style="cyan", expand=False))
     if not questionary.confirm("Confirm and open the browser?", default=False, auto_enter=False).ask():
         return
-    opts = SimpleNamespace(dry=False, submit=True, auto_affirm=True, skip_ssn=not ssn, capture=False, force=force, cleo=True)
+    opts = SimpleNamespace(dry=False, submit=True, auto_affirm=True, skip_ssn=not ssn, capture=False, force=force, cleo=True,
+                           ssns=ssns)
     before = {rows[i]["serial_number"]: rows[i]["status"] for i in indices}
     try:
         atf.file_rows(rows, indices, opts)
     finally:
+        atf.set_ssns({})
+        opts.ssns = ssns = None
         P.finish()
         after = atf.load_rows()
         con.print()
@@ -881,6 +901,16 @@ STATES = ["Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", 
 # 99 characters: the Form 1 PDF eForms makes prints only the first 100 (atf.DESCRIPTION_MAX; the old default
 # was 102 and came out "...UNTIL A FORM 1 IS APPROV", issue #7)
 DEFAULT_DESCRIPTION = "I POSSESS NO PARTS OR PLANS AND WILL NOT PURCHASE OR MANUFACTURE ANY PARTS UNTIL FORM 1 IS APPROVED"
+
+
+def _ssn_line(ssn, ssns, people):
+    if not ssn:
+        return "left blank"
+    if len(ssns) == people:
+        return "entered once, filled in on each form (memory only)"
+    if ssns:
+        return f"filled in for {len(ssns)} of {people}; you type the rest on each form"
+    return "you type it on each form"
 
 
 def _race(current):

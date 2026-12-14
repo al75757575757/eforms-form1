@@ -212,7 +212,7 @@ class Script:
 @pytest.fixture
 def answers(monkeypatch):
     s = Script()
-    for kind in ("select", "checkbox", "confirm", "text", "path", "autocomplete"):
+    for kind in ("select", "checkbox", "confirm", "text", "path", "autocomplete", "password"):
         monkeypatch.setattr(questionary, kind, lambda msg, _k=kind, **kw: s.prompt(_k, msg, kw))
     return s
 
