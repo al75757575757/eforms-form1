@@ -218,21 +218,33 @@ def test_mismatched_second_entry_stops_before_anything_opens(configured, answers
     assert "They don't match" in screen.getvalue()
 
 
-def test_ssn_box_found_by_its_caption_like_eforms(monkeypatch):
-    """eForms' Responsible Person popup (screenshot 2026-12-14): "SSN" is a caption cell beside an unlabeled box,
-    with a hint under it; the zip box follows."""
+def test_ssn_box_found_in_its_row_like_eforms(monkeypatch):
+    """eForms' Add/Edit Responsible Person popup, as captured 2026-12-14: rows of <label> (no `for`) + input, and the
+    Responsible Persons table's View menu also has a <span>SSN</span> (a column toggle) with inputs after it."""
     said, asked = [], []
     monkeypatch.setattr(atf, "emit", lambda kind, text, **d: said.append(text))
     monkeypatch.setattr(atf, "ask", lambda prompt: asked.append(prompt) or "")
-    pw, page = _page_with("""<div class=modal><table>
-        <tr><td class=lbl>SSN</td><td><input type=text class=form-control maxlength=11><br>
-            <small>Not required. Failure to provide may delay processing</small></td></tr>
-        <tr><td class=lbl><span class=req>*</span>Zip Code</td><td><input id=zipCode></td></tr></table></div>""")
+    pw, page = _page_with("""
+        <div class="d-inline-block viewBtn dropdown"><button id=viewsBasic>View</button>
+          <div class=dropdown-menu style="display:block"><button class=dropdown-item id=SSNViewBtn><span class=value>SSN</span></button></div></div>
+        <input id=tableFilter>
+        <fieldset>
+          <div class="row align-label-right "><div class="col-sm-4"><label>*Citizenship</label></div>
+            <div class="col-sm-5"><select id=citizenType><option>U.S.CITIZEN</option></select></div></div>
+          <div class="row align-label-right "><div class="col-sm-4"><label>SSN</label></div>
+            <div class="col-sm-5"><input type=text class="form-control ng-pristine" maxlength=11>
+            <div>Not required. Failure to provide may delay processing</div></div></div>
+          <div class="row align-label-right "><div class="col-sm-4"><label>*Zip Code</label></div>
+            <div class="col-sm-5"><input id=zipCode></div></div>
+        </fieldset>
+        <script>const b = document.querySelector('fieldset input[maxlength]');
+          b.addEventListener('input', e => { const d = e.target.value.replace(/\\D/g, '').slice(0, 9);
+            e.target.value = [d.slice(0, 3), d.slice(3, 5), d.slice(5)].filter(Boolean).join('-'); });</script>""")
     try:
         atf.set_ssns({"1": "123456789"})
         atf._run_steps(page, PAUSE, {}, False, [])
-        assert page.locator("input").first.input_value() == "123456789" and asked == []
-        assert page.locator("#zipCode").input_value() == ""
+        assert page.locator("fieldset input[maxlength]").input_value() == "123-45-6789" and asked == []
+        assert page.locator("#zipCode").input_value() == page.locator("#tableFilter").input_value() == ""
     finally:
         atf.set_ssns({})
         pw.stop()
