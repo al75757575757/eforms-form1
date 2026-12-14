@@ -3365,7 +3365,13 @@ _SSN_FIELD = ("input[id*=ssn i], input[name*=ssn i], input[formcontrolname*=ssn 
 def _ssn_field(page):
     """The one visible SSN box on the open popup, or None when there isn't exactly one (then you type it by hand)."""
     found = []
-    for loc in (page.locator(_SSN_FIELD), page.get_by_label(re.compile(r"\bSSN\b|social security", re.I))):
+    # eForms' popup (2026-12): a caption "SSN" beside the box, not a <label for>: the first input after the one element
+    # whose own text is exactly "SSN" (or "Social Security Number").
+    caption = ("xpath=(//*[not(self::script or self::style or self::option)][normalize-space(text())='SSN' or "
+               "normalize-space(text())='*SSN' or normalize-space(text())='Social Security Number']"
+               "/following::input[not(@type='hidden')][1])")
+    for loc in (page.locator(_SSN_FIELD), page.get_by_label(re.compile(r"\bSSN\b|social security", re.I)),
+                page.locator(caption)):
         for i in range(loc.count()):
             el = loc.nth(i)
             try:

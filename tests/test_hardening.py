@@ -216,3 +216,23 @@ def test_mismatched_second_entry_stops_before_anything_opens(configured, answers
     answers(pick("File 1 queued"), TICKED, True, FAKE, "123-45-6780", lambda kw: "quit")
     ui.menu()
     assert "They don't match" in screen.getvalue()
+
+
+def test_ssn_box_found_by_its_caption_like_eforms(monkeypatch):
+    """eForms' Responsible Person popup (screenshot 2026-12-14): "SSN" is a caption cell beside an unlabeled box,
+    with a hint under it; the zip box follows."""
+    said, asked = [], []
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: said.append(text))
+    monkeypatch.setattr(atf, "ask", lambda prompt: asked.append(prompt) or "")
+    pw, page = _page_with("""<div class=modal><table>
+        <tr><td class=lbl>SSN</td><td><input type=text class=form-control maxlength=11><br>
+            <small>Not required. Failure to provide may delay processing</small></td></tr>
+        <tr><td class=lbl><span class=req>*</span>Zip Code</td><td><input id=zipCode></td></tr></table></div>""")
+    try:
+        atf.set_ssns({"1": "123456789"})
+        atf._run_steps(page, PAUSE, {}, False, [])
+        assert page.locator("input").first.input_value() == "123456789" and asked == []
+        assert page.locator("#zipCode").input_value() == ""
+    finally:
+        atf.set_ssns({})
+        pw.stop()
