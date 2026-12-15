@@ -1518,7 +1518,55 @@ def read_person(path):
 
 
 # ---------- Browser ----------
+# Hardened fork: staying logged in between menu tasks. The menu turns this on (allow_keep); at the end of a task
+# _shutdown then offers "back to the menu, still logged in", and the next task's _browser() hands back that same
+# browser and page (_wait_for_login skips the log-in prompt while it is still logged in). Ctrl-C, an unexpected error,
+# Quit and the end of the program still log out and close (end_session). The command line never keeps a session.
+_keep_ok = False
+_session = None      # (pw, ctx, page) left open, logged in, by the last task
+_reused = False   # the page _browser() just returned is a kept one
+
+
+def allow_keep(on=True):
+    global _keep_ok
+    _keep_ok = bool(on)
+
+
+def _logged_in(page):
+    try:
+        return not page.is_closed() and not _on_login_page(page) and page.get_by_text("Log Out", exact=False).first.is_visible()
+    except Exception:
+        return False
+
+
+def session_open():
+    """Is a browser kept open (logged in) from the last task?"""
+    return _session is not None
+
+
+def end_session():
+    """Log out and close a browser kept open between tasks, if any (Quit, and the end of the program). Never raises."""
+    global _session
+    kept, _session = _session, None
+    if kept:
+        pw, ctx, page = kept
+        _shutdown(page, ctx, pw, keep=False)
+
+
 def _browser():
+    global _session, _reused
+    _reused = False
+    if _session is not None:
+        pw, ctx, page = _session
+        _session = None
+        try:
+            if page.is_closed():
+                page = ctx.pages[-1] if ctx.pages else ctx.new_page()
+            page.title()  # still there? (closing the window by hand ends it)
+            _reused = True
+            return pw, ctx, page
+        except Exception:
+            _shutdown(page, ctx, pw, logout=False, keep=False)
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
     # handle_sigint=False: Ctrl-C must not kill the browser, or the finally-logout can't run and the account locks
@@ -1634,7 +1682,17 @@ def _on_login_page(page):
 def _wait_for_login(page, prompt):
     """Ask the user to log in and press Enter; go on only once the browser shows a logged-in eForms page (one with a
     Log Out link). Pressing Enter while still on the ATF login page used to end in a 30 s timeout and a traceback.
-    Another tab of the same browser that is logged in is used instead. Returns the page to use; q stops."""
+    Another tab of the same browser that is logged in is used instead. Returns the page to use; q stops.
+    A browser kept from the last task that is still logged in: straight to a fresh home page, no prompt."""
+    if _reused:
+        if _logged_in(page):
+            emit("info", "Still logged in to eForms from the last task: carrying on in the same browser.")
+            try:
+                _go_home(page, reload=True)
+                return page
+            except Exception:
+                pass
+        emit("warn", "The eForms session from the last task has ended (timed out?). Log in again in the same browser.")
     while True:
         if ask(prompt).strip().lower() == "q":
             raise SystemExit("Stopped before anything was done on eForms.")
@@ -3647,7 +3705,21 @@ def _check_picks(page, picks, rounds=2):
             _pick(loc, val)
 
 
-def _shutdown(page, ctx, pw, logout=True):
+def _shutdown(page, ctx, pw, logout=True, keep=True):
+    """End a task's browser: log out (unless logout=False) and close. From the menu (allow_keep), at the end of a task
+    that stopped normally or with a reported failure, and while still logged in, first offer to keep the browser
+    open and logged in for the next task. Ctrl-C and unexpected errors always log out."""
+    global _session
+    exc = sys.exc_info()[1]
+    if keep and logout and _keep_ok and (exc is None or isinstance(exc, SystemExit)) and _logged_in(page):
+        try:
+            stay = ask("Back to the menu and stay logged in for the next task? [Y/n] ").strip().lower() not in ("n", "no")
+        except BaseException:
+            stay = False
+        if stay:
+            _session = (pw, ctx, page)
+            emit("info", "Still logged in: the next eForms task uses this browser. Quit logs out and closes it.")
+            return
     try:
         if logout:
             _logout(page)
@@ -3681,10 +3753,15 @@ def _file_one(page, args, trust, steps, rows, idx):
     try:
         _run_steps(page, steps, ctx_vals, args.dry, bad, skip_tags={"ssn"} if args.skip_ssn else ())
     except Exception as e:
+        if page is not None and _serial_taken(page):
+            emit("error", f"\n*** {item['serial_number']}: eForms says this serial is already used (\"existing Serial Number "
+                          "with the same Type, Manufacturer, Model, and Caliber\"). Skipped; the batch goes on. ***")
+            _save_failure(page)
+            return "taken"
         emit("error", f"\n*** STEP FAILED: {_current_step}: {str(e).splitlines()[0]} ***")
         if page is not None:
             _save_failure(page)
-        ask("Browser left open on the failing page. Look at it, then press Enter to log out and close... ")
+        ask("Browser left open on the failing page. Look at it, then press Enter... ")
         sys.exit(1)
     if bad:
         emit("error", f"\n*** {len(bad)} PROBLEM(S) (above): DO NOT tick the verification box. ***")
@@ -3697,11 +3774,19 @@ def _file_one(page, args, trust, steps, rows, idx):
                 emit("error", f"Sign & Submit may have gone through: row {idx + 1} is marked PENDING. Check the dashboard.")
             else:
                 emit("info", "Sign & Submit was not clicked; nothing was filed.")
-            ask("Browser left open. Press Enter to log out and close... ")
+            ask("Browser left open. Press Enter... ")
             sys.exit(1)
     else:
         emit("info", "\nFilled. REVIEW everything in the browser. Submit yourself. Not submitting.")
     return rows[idx]["status"] == "filed"
+
+
+def _serial_taken(page):
+    """Is eForms showing its duplicate-serial error (Line Item, after Add Firearm)?"""
+    try:
+        return page.get_by_text("existing Serial Number", exact=False).first.is_visible()
+    except Exception:
+        return False
 
 
 def _start_form(page, portal, args, serial, first):
@@ -3769,11 +3854,20 @@ def file_rows(rows, todo, args):
             page = _wait_for_login(page, "Log in (MFA included) and wait for the eForms home page, then press Enter (the script opens the Form 1)... ")
         else:
             page = _wait_for_login(page, "Log in (MFA included), open a NEW Form 1 and stop on the applicant-type page (Trust/Individual choice). Without --auto-affirm, click the \"I affirm\" popup yourself. Then press Enter... ")
-        filed_now = {}
+        filed_now, taken = {}, []
         for n, idx in enumerate(todo):
             if not _start_form(page, portal, args, rows[idx]["serial_number"], first=not n):
                 break
-            if _file_one(page, args, trust, steps, rows, idx):
+            result = _file_one(page, args, trust, steps, rows, idx)
+            if result == "taken":  # that form stays a draft without a firearm; the next row starts a new one
+                taken.append(rows[idx]["serial_number"])
+                try:
+                    _go_home(page, reload=True)
+                except Exception as e:
+                    emit("warn", f"Couldn't get back to the home page ({str(e).splitlines()[0]}); stopping the batch.")
+                    break
+                continue
+            if result:
                 filed_now[rows[idx]["serial_number"]] = rows[idx].get("filed_date") or today
             elif args.submit:
                 emit("warn", f"Row {idx + 1} was not filed; stopping the batch.")
@@ -3792,13 +3886,18 @@ def file_rows(rows, todo, args):
             except Exception as e:
                 emit("warn", f"Couldn't get the Form 1 CLEO copies ({str(e).splitlines()[0]}); "
                              "Advanced > Make CLEO packets tries again while the forms are in process.")
+        if taken:
+            emit("warn", f"Skipped, serial already used on eForms: {', '.join(taken)}. They're still queued. "
+                         "Usually an earlier attempt left a DRAFT with that serial: delete it in eForms (Form Status: DRAFT) "
+                         "and file again, or give the suppressor a new serial (Edit or remove a queued suppressor).")
         if args.capture:
             OUT.mkdir(exist_ok=True)
             dest = OUT / f"capture_{datetime.now():%Y%m%d_%H%M%S}.jsonl"
             print(f"CAPTURE MODE: do the remaining steps by hand; press Enter at each new screen to record it ('q' to finish). Saving to {dest}")
             _capture_loop(page, dest)
-        ask("Press Enter to log out and close the browser... ")
-    finally:  # runs on errors, sys.exit and Ctrl-C too: eForms allows one session, so always log out
+        if not _keep_ok:  # from the menu, _shutdown asks instead (stay logged in, or log out and close)
+            ask("Press Enter to log out and close the browser... ")
+    finally:  # runs on errors, sys.exit and Ctrl-C too: eForms allows one session, so log out (or, from the menu, keep it)
         set_ssns({})  # this batch's SSNs are forgotten with the session
         _shutdown(page, ctx, pw)
 

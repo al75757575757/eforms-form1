@@ -1993,7 +1993,8 @@ def menu():
         if new:
             choices.append(questionary.Choice(f"⬆ Update to version {new['version']}", update_flow))
         choices += [questionary.Choice("Check approvals on eForms", approvals_flow), questionary.Choice("Settings", settings_menu),
-                    questionary.Choice("Advanced…", advanced_flow), questionary.Choice("Quit", "quit")]
+                    questionary.Choice("Advanced…", advanced_flow),
+                    questionary.Choice("Quit (logs out of eForms)" if atf.session_open() else "Quit", "quit")]
         what = questionary.select("What next?", choices=choices).ask()
         if what in (None, "quit"):
             return
@@ -2033,7 +2034,10 @@ if __name__ == "__main__":
         atf.main()
     else:
         atf.make_private()
+        atf.allow_keep(True)  # hardened fork: a task can leave eForms logged in for the next one (Quit logs out)
         try:
             menu()
         except KeyboardInterrupt:
             pass
+        finally:
+            atf.end_session()

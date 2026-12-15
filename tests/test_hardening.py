@@ -270,3 +270,154 @@ def test_ssn_waits_for_a_late_box_and_retypes_after_a_rerender(monkeypatch):
     finally:
         atf.set_ssns({})
         pw.stop()
+
+
+# ---------- staying logged in between menu tasks ----------
+from types import SimpleNamespace  # noqa: E402
+
+
+@pytest.fixture
+def keep(monkeypatch):
+    """A real headless page that looks logged in (a Log Out link); records log-outs and closes; allow_keep on."""
+    from playwright.sync_api import sync_playwright
+    st = {"logouts": 0, "asked": [], "answer": "", "opened": 0}
+
+    def browser():
+        st["opened"] += 1
+        pw = sync_playwright().start()
+        ctx = pw.chromium.launch(headless=True).new_context()
+        page = ctx.new_page()
+        page.set_content("<a href='#'>Log Out</a>")
+        st["page"] = page
+        return pw, ctx, page
+    monkeypatch.setattr(atf, "_logout", lambda page: st.__setitem__("logouts", st["logouts"] + 1))
+    monkeypatch.setattr(atf, "_go_home", lambda page, reload=False: None)
+    monkeypatch.setattr(atf, "ask", lambda prompt: st["asked"].append(prompt) or st["answer"])
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: None)
+    real = atf._browser
+
+    def through_keep():  # the real _browser's reuse path, a fake fresh browser
+        if atf._session is not None:
+            return real()
+        atf._reused = False
+        return browser()
+    monkeypatch.setattr(atf, "_browser", through_keep)
+    atf.allow_keep(True)
+    yield st
+    atf.end_session()
+    atf.allow_keep(False)
+
+
+def test_a_task_can_leave_eforms_logged_in_for_the_next(keep):
+    pw, ctx, page = atf._browser()
+    atf._shutdown(page, ctx, pw)                                               # Enter = yes, stay
+    assert keep["logouts"] == 0 and atf._session and "stay logged in" in keep["asked"][-1]
+    pw2, ctx2, page2 = atf._browser()
+    assert page2 is page and atf._reused and keep["opened"] == 1
+    keep["asked"].clear()
+    assert atf._wait_for_login(page2, "Log in…") is page2 and keep["asked"] == []   # no log-in prompt
+    keep["answer"] = "n"
+    atf._shutdown(page2, ctx2, pw2)                                            # no: log out and close
+    assert keep["logouts"] == 1 and atf._session is None
+
+
+def test_quit_logs_out_a_kept_session(keep):
+    pw, ctx, page = atf._browser()
+    atf._shutdown(page, ctx, pw)
+    assert atf._session and keep["logouts"] == 0
+    atf.end_session()
+    assert keep["logouts"] == 1 and atf._session is None and page.is_closed()
+
+
+def test_ctrl_c_and_crashes_always_log_out(keep):
+    for boom in (KeyboardInterrupt, RuntimeError):
+        pw, ctx, page = atf._browser()
+        try:
+            raise boom()
+        except BaseException:
+            atf._shutdown(page, ctx, pw)
+        assert atf._session is None
+    assert keep["logouts"] == 2 and keep["asked"] == []
+
+
+def test_a_reported_failure_can_still_stay_logged_in(keep):
+    pw, ctx, page = atf._browser()
+    try:
+        raise SystemExit(1)                                                    # what _file_one does after a failure
+    except SystemExit:
+        atf._shutdown(page, ctx, pw)
+    assert atf._session and keep["logouts"] == 0
+
+
+def test_not_logged_in_is_never_kept(keep):
+    pw, ctx, page = atf._browser()
+    page.set_content("<p>ATF login</p>")
+    atf._shutdown(page, ctx, pw)
+    assert atf._session is None and keep["asked"] == []
+
+
+def test_a_timed_out_kept_session_asks_to_log_in_again(keep):
+    pw, ctx, page = atf._browser()
+    atf._shutdown(page, ctx, pw)
+    pw, ctx, page = atf._browser()
+    page.set_content("<p>session expired</p>")
+    seen = []
+
+    def login(prompt):  # the user logs in again in the same window
+        seen.append(prompt)
+        page.set_content("<a href='#'>Log Out</a>")
+        return ""
+    atf.ask = login
+    assert atf._wait_for_login(page, "Log in…") is page and seen == ["Log in…"]
+    atf._shutdown(page, ctx, pw, keep=False)
+
+
+def test_command_line_never_keeps(keep):
+    atf.allow_keep(False)
+    pw, ctx, page = atf._browser()
+    atf._shutdown(page, ctx, pw)
+    assert atf._session is None and keep["logouts"] == 1 and keep["asked"] == []
+
+
+# ---------- a serial eForms already has: skip it, keep going ----------
+def test_duplicate_serial_is_skipped_and_the_batch_goes_on(configured, portal, monkeypatch):
+    queue(("S1", "9"), ("S2", "9"), ("S3", "9"))
+    portal([("S1", "9"), ("S2", "9"), ("S3", "9")])
+    said, done = [], []
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: said.append(text))
+    monkeypatch.setattr(atf, "ask", lambda prompt: "")
+    monkeypatch.setattr(atf, "_go_home", lambda page, reload=False: page.evaluate("home()"))
+    monkeypatch.setattr(atf, "_save_failure", lambda page: None)
+    monkeypatch.setattr(atf, "_find_5320", lambda *a, **k: None)
+    monkeypatch.setattr(atf, "_check_5320", lambda *a, **k: [])
+
+    def run_steps(page, steps, ctx_vals, dry, bad, skip_tags=()):
+        if ctx_vals["serial_number"] == "S2":
+            page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div id=dup>You have entered an existing "
+                          "Serial Number with the same Type, Manufacturer, Model, and Caliber.</div>')")
+            raise RuntimeError("Timeout 3000ms exceeded")
+        page.evaluate("document.getElementById('dup') && document.getElementById('dup').remove()")
+        done.append(ctx_vals["serial_number"])
+    monkeypatch.setattr(atf, "_run_steps", run_steps)
+    monkeypatch.setattr(atf, "_submit", lambda page, item, bad, rows, idx, length, force=False:
+                        rows[idx].update(status="filed", application_number="1"))
+    rows = atf.load_rows()
+    atf.file_rows(rows, [0, 1, 2], SimpleNamespace(dry=False, submit=True, auto_affirm=True, skip_ssn=True,
+                                                   capture=False, cleo=False))
+    assert done == ["S1", "S3"]
+    assert [r["status"] for r in rows] == ["filed", "", "filed"]               # S2 still queued
+    assert any("Skipped, serial already used on eForms: S2" in t for t in said)
+
+
+def test_other_failures_still_stop_the_batch(configured, portal, monkeypatch):
+    queue(("S1", "9"), ("S2", "9"))
+    portal([("S1", "9"), ("S2", "9")])
+    monkeypatch.setattr(atf, "emit", lambda kind, text, **d: None)
+    monkeypatch.setattr(atf, "ask", lambda prompt: "")
+    monkeypatch.setattr(atf, "_save_failure", lambda page: None)
+    monkeypatch.setattr(atf, "_find_5320", lambda *a, **k: None)
+    monkeypatch.setattr(atf, "_check_5320", lambda *a, **k: [])
+    monkeypatch.setattr(atf, "_run_steps", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Timeout")))
+    with pytest.raises(SystemExit):
+        atf.file_rows(atf.load_rows(), [0, 1], SimpleNamespace(dry=False, submit=True, auto_affirm=True, skip_ssn=True,
+                                                               capture=False, cleo=False))
